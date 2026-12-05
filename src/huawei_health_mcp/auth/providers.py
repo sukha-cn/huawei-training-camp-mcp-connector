@@ -5,7 +5,12 @@ from __future__ import annotations
 import asyncio
 import os
 
-from .browser_session import browser_channel, capture_from_context, profile_path
+from .browser_session import (
+    apply_session_state,
+    browser_channel,
+    capture_from_context,
+    profile_path,
+)
 from .credential_store import CredentialStore, StoredCredentials
 
 _ENV_TO_HEADER = {
@@ -45,6 +50,10 @@ class BrowserSessionProvider:
 
         profile = profile_path()
         profile.mkdir(parents=True, exist_ok=True)
+        try:
+            previous = self.store.load()
+        except Exception:
+            previous = None
         async with async_playwright() as playwright:
             context = await playwright.chromium.launch_persistent_context(
                 user_data_dir=str(profile),
@@ -52,12 +61,19 @@ class BrowserSessionProvider:
                 channel=browser_channel(),
             )
             try:
-                headers, page_url = await capture_from_context(
+                if previous is not None and previous.session_state:
+                    await apply_session_state(context, previous.session_state)
+                headers, page_url, session_state = await capture_from_context(
                     context,
                     timeout_seconds=self.timeout_seconds,
                     start_url=start_url,
+                    assist_authorize=True,
                 )
-                return StoredCredentials(headers=headers, page_url=page_url or start_url)
+                return StoredCredentials(
+                    headers=headers,
+                    page_url=page_url or start_url,
+                    session_state=session_state,
+                )
             except asyncio.TimeoutError:
                 return None
             finally:

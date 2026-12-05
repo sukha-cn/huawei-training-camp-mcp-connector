@@ -18,9 +18,16 @@ from src.huawei_health_mcp.auth.browser_session import (
     capture_from_context,
     profile_path,
 )
-from src.huawei_health_mcp.auth.credential_store import CredentialStore, StoredCredentials
+from src.huawei_health_mcp.auth.credential_store import (
+    CredentialStore,
+    CredentialStoreError,
+    StoredCredentials,
+)
 
 _PHASE = "initialization"
+
+# 直接打开应用入口，省掉手工找页面的步骤。
+TRAINING_CAMP_URL = "https://health.cloud.huawei.com/TrainingCamp"
 
 
 async def run(round_number: int) -> int:
@@ -44,13 +51,20 @@ async def run(round_number: int) -> int:
         )
         page = context.pages[0] if context.pages else await context.new_page()
 
-        _PHASE = "wait for the user to open the Training Camp page"
-        print(f"第 {round_number} 轮：请在专用浏览器中打开你已确认可访问数据的 Huawei Training Camp 页面。")
-        print("然后自行登录并查看训练记录；不要打开 health.huawei.com，探测器不会替你猜入口。")
+        _PHASE = "open the Training Camp page"
+        try:
+            await page.goto(TRAINING_CAMP_URL, wait_until="domcontentloaded")
+        except Exception:
+            # The capture listener stays active; the user can navigate manually.
+            pass
+
+        _PHASE = "wait for the user to sign in"
+        print(f"第 {round_number} 轮：窗口已打开 Training Camp 页面。")
+        print("若显示登录，请在该窗口里完成登录（扫码），然后点进「训练记录」让数据加载。")
         capture_task = asyncio.create_task(
             capture_from_context(context, timeout_seconds=180)
         )
-        print("页面数据加载后回到此窗口按 Enter；成功时凭证会直接用本地加密存储保存，不会显示。")
+        print("数据加载完成后回到此窗口按 Enter；成功时凭证会加密保存到本地凭证存储，不会显示。")
         await asyncio.to_thread(input)
         done, _ = await asyncio.wait({capture_task}, timeout=3)
         if done:
@@ -61,8 +75,18 @@ async def run(round_number: int) -> int:
         await context.close()
 
     if captured:
-        headers, page_url = captured
-        CredentialStore().save(StoredCredentials(headers=headers, page_url=page_url))
+        print("已捕获成功训练请求，正在写入本地凭证存储…")
+        headers, page_url, session_state = captured
+        try:
+            CredentialStore().save(
+                StoredCredentials(
+                    headers=headers, page_url=page_url, session_state=session_state
+                )
+            )
+        except CredentialStoreError as exc:
+            print(f"捕获成功，但写入本地凭证存储失败：{exc}")
+            print("请重跑本脚本；若持续失败，检查钥匙串是否被锁定或拒绝授权。")
+            return 3
         print("本轮通过：已捕获成功训练请求，并把认证信息加密保存到当前系统用户的本地凭证存储。")
         return 0
     print("本轮未通过：未观察到符合条件的目标请求；没有保存认证信息。")

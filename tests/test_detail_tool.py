@@ -24,6 +24,17 @@ from src.huawei_health_mcp.server import get_activity_detail
 
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_activity_detail.json"
 
+
+@pytest.fixture(autouse=True)
+def _dummy_htc_env(monkeypatch):
+    """提供假认证环境变量，保证套件在有无真实本地凭证的宿主上都行为一致。
+
+    参数校验类用例需要在 client 构造之后才走到被测逻辑；宿主上若没有本地
+    凭证也没有环境变量，create_htc_client 会先抛认证错误，掩盖被测校验。
+    """
+    monkeypatch.setenv("HTC_AUTHORIZATION", "Bearer dummy-for-tests")
+    monkeypatch.setenv("HTC_CLIENT_ID", "dummy-for-tests")
+
 # 与 synthetic fixture 中 detail 对象一致的记录级值（毫秒 / int）
 TARGET_ID = "synthetic-detail-0001"
 RECORD_START_MS = 1786706473000

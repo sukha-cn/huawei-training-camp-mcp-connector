@@ -1,3 +1,5 @@
+import base64
+import json
 import subprocess
 import sys
 
@@ -8,6 +10,8 @@ from src.huawei_health_mcp.auth.credential_store import (
     CredentialStore,
     CredentialStoreError,
     StoredCredentials,
+    _deserialize,
+    _serialize,
 )
 
 _HEADERS = {"Authorization": "Bearer synthetic-secret", "x-client-id": "synthetic-id"}
@@ -40,6 +44,30 @@ def test_store_rejects_unrecognized_headers():
         }))
 
 
+def test_session_state_round_trips():
+    """登录态快照必须随凭证一起存取，否则下次还得人工登录。"""
+    credentials = StoredCredentials(
+        _HEADERS,
+        "https://camp.example/training#/dashboard",
+        {"cookies": [{"name": "sid", "value": "synthetic"}], "origins": []},
+    )
+    assert _deserialize(_serialize(credentials)) == credentials
+
+
+def test_legacy_payload_without_session_state_still_loads():
+    legacy = json.dumps(
+        {"headers": _HEADERS, "page_url": "https://camp.example/training"}
+    ).encode()
+    restored = _deserialize(legacy)
+    assert restored.session_state is None
+    assert restored.headers == _HEADERS
+
+
+def test_invalid_session_state_is_rejected():
+    with pytest.raises(CredentialStoreError):
+        _serialize(StoredCredentials(_HEADERS, None, "not-a-mapping"))
+
+
 def test_storage_capability_matches_platform():
     """supported()/backend_name() must agree with the platform branch logic."""
     expected = {"win32": "dpapi", "darwin": "keychain"}.get(sys.platform)
@@ -69,8 +97,8 @@ class _FakeSecurity:
 
     def __call__(self, args, *, stdin_text=None):
         self.calls.append((list(args), stdin_text))
-        if args == ["-i"]:
-            self.stored = stdin_text.split('-w "', 1)[1].rsplit('"', 1)[0]
+        if args[0] == "add-generic-password":
+            self.stored = args[args.index("-w") + 1]
             return subprocess.CompletedProcess(["security", *args], 0, "", "")
         if args[0] == "find-generic-password":
             if self.stored is None:
@@ -93,11 +121,12 @@ def fake_security(monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Keychain only")
-def test_keychain_round_trip_never_puts_secret_in_argv(fake_security):
+def test_keychain_round_trip_keeps_plaintext_out_of_argv(fake_security):
     store = CredentialStore(keychain_service="HuaweiTrainingCampMCP/test")
     credentials = StoredCredentials(
         headers=_HEADERS,
         page_url="https://camp.example/training",
+        session_state={"cookies": [{"name": "sid", "value": "synthetic-cookie"}]},
     )
     assert store.exists() is False
 
@@ -105,13 +134,19 @@ def test_keychain_round_trip_never_puts_secret_in_argv(fake_security):
     assert store.exists() is True
     assert store.load() == credentials
 
-    # The payload travels on stdin as base64; no argument carries the secret.
-    for args, _ in fake_security.calls:
-        assert "synthetic-secret" not in " ".join(args)
-    write_calls = [(args, stdin) for args, stdin in fake_security.calls if args == ["-i"]]
+    # 明文从不进命令行；载荷以 base64 传递（`security -i` 有单行长度上限，
+    # 带登录态快照时会超限，所以走 argv）。
+    write_calls = [
+        (args, stdin) for args, stdin in fake_security.calls
+        if args and args[0] == "add-generic-password"
+    ]
     assert len(write_calls) == 1
-    _, write_stdin = write_calls[0]
-    assert "synthetic-secret" not in write_stdin
+    args, _ = write_calls[0]
+    joined = " ".join(args)
+    assert "synthetic-secret" not in joined
+    assert "synthetic-cookie" not in joined
+    payload = base64.b64decode(args[args.index("-w") + 1]).decode()
+    assert "synthetic-secret" in payload
 
     store.clear()
     assert store.exists() is False

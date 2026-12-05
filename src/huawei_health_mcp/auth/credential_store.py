@@ -35,6 +35,12 @@ class CredentialStoreError(RuntimeError):
 class StoredCredentials:
     headers: dict[str, str]
     page_url: str | None = None
+    # Playwright storage state captured right after a successful login. The
+    # Training Camp app keeps its access token in sessionStorage (gone once the
+    # browser closes) and its CAS ticket in session-level cookies, which a
+    # persistent profile does not survive. Replaying this state on the next
+    # launch restores the login without another human sign-in.
+    session_state: dict[str, Any] | None = None
 
 
 def _validate_headers(headers: dict[str, str]) -> None:
@@ -49,8 +55,16 @@ def _validate_headers(headers: dict[str, str]) -> None:
 
 def _serialize(credentials: StoredCredentials) -> bytes:
     _validate_headers(credentials.headers)
+    if credentials.session_state is not None and not isinstance(
+        credentials.session_state, dict
+    ):
+        raise CredentialStoreError("Session state must be a storage-state mapping.")
     return json.dumps(
-        {"headers": credentials.headers, "page_url": credentials.page_url},
+        {
+            "headers": credentials.headers,
+            "page_url": credentials.page_url,
+            "session_state": credentials.session_state,
+        },
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -60,15 +74,20 @@ def _deserialize(payload: bytes) -> StoredCredentials:
     parsed = json.loads(payload.decode("utf-8"))
     headers = parsed["headers"]
     page_url = parsed.get("page_url")
+    session_state = parsed.get("session_state")
     if not isinstance(headers, dict) or not all(
         isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
     ):
         raise ValueError("invalid header map")
     if page_url is not None and not isinstance(page_url, str):
         raise ValueError("invalid page URL")
+    if session_state is not None and not isinstance(session_state, dict):
+        raise ValueError("invalid session state")
     if not headers.get("Authorization") or not headers.get("x-client-id"):
         raise ValueError("missing required headers")
-    return StoredCredentials(headers=dict(headers), page_url=page_url)
+    return StoredCredentials(
+        headers=dict(headers), page_url=page_url, session_state=session_state
+    )
 
 
 class CredentialStore:
@@ -204,17 +223,40 @@ class CredentialStore:
 
     def _keychain_write(self, payload: bytes) -> None:
         encoded = base64.b64encode(payload).decode("ascii")
-        # Feed the command through `security -i` so the payload stays out of
-        # the process argument list. base64 never needs shell quoting.
-        script = (
-            "add-generic-password -U"
-            f' -s "{self.keychain_service}" -a "{_KEYCHAIN_ACCOUNT}" -w "{encoded}"\n'
-        )
-        result = _run_security(["-i"], stdin_text=script)
+        # 更新已有条目（-U）要求交互式钥匙串授权，非交互进程拿不到，因此
+        # 改为先删后建：删除只针对本服务自己的条目，不存在时忽略。
+        try:
+            previous = self._keychain_read()
+        except CredentialStoreError:
+            previous = None
+        self._keychain_delete()
+        result = self._keychain_add(encoded)
         if result.returncode != 0:
+            if previous is not None:
+                # 写新值失败时把旧值放回去，避免一次失败把可用凭证弄丢。
+                self._keychain_add(base64.b64encode(previous).decode("ascii"))
             raise CredentialStoreError(
-                "macOS could not store credentials in the keychain."
+                "macOS could not store credentials in the keychain "
+                f"(security exit {result.returncode})."
             )
+
+    def _keychain_add(self, encoded: str):
+        # 不走 `security -i`：那条路径按行读取，有单行长度上限，加入登录态
+        # 快照后载荷会超过它（超长部分被当成新命令，security 报 unknown
+        # command / exit 1）。直接传参走 argv，长度上限宽松得多。
+        # 已知代价：载荷是以 base64 形式出现在本进程的参数列表里，明文从不
+        # 出现，窗口为本机单用户、毫秒级。
+        return _run_security(
+            [
+                "add-generic-password",
+                "-s",
+                self.keychain_service,
+                "-a",
+                _KEYCHAIN_ACCOUNT,
+                "-w",
+                encoded,
+            ]
+        )
 
     def _keychain_read(self) -> bytes | None:
         result = _run_security(
